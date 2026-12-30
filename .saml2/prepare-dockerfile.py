@@ -59,9 +59,8 @@ if python_marker not in text:
     )
     text = text.replace(python_needle, python_injected, 1)
 
-# 4. Start from LibreNMS's release lock, selectively move known vulnerable
-# Composer packages to compatible fixed releases, add SAML2, report the complete
-# audit, and block publication only when High/Critical advisories remain.
+# 4. Declare SAML2 before the targeted update. Socialite and LightSAML share
+# phpseclib, so Composer must be free to resolve all three in the same pass.
 saml_marker = "socialiteproviders/saml2"
 composer_needle = (
     '  && su librenms -s /bin/sh -c '
@@ -82,15 +81,22 @@ if text.count(composer_needle) != 1:
 
 composer_injected = composer_needle + (
     '  && su librenms -s /bin/sh -c '
+    '"COMPOSER_CACHE_DIR=/tmp composer require socialiteproviders/saml2:^4.8 '
+    '--no-update --no-interaction --no-ansi --no-scripts --no-progress" \\\n'
+    '  && su librenms -s /bin/sh -c '
     '"FORCE=1 COMPOSER_CACHE_DIR=/tmp composer update '
-    'laravel/framework league/commonmark league/flysystem phpseclib/phpseclib '
+    'socialiteproviders/saml2 laravel/socialite phpseclib/phpseclib '
+    'laravel/framework league/commonmark league/flysystem '
     '--with-all-dependencies --minimal-changes --no-dev '
     '--no-interaction --no-ansi --no-progress" \\\n'
     '  && su librenms -s /bin/sh -c '
-    '"COMPOSER_CACHE_DIR=/tmp composer require socialiteproviders/saml2:^4.8 '
-    '--no-interaction --no-ansi --no-scripts --no-progress" \\\n'
+    '"COMPOSER_CACHE_DIR=/tmp composer dump-autoload -o --no-dev --no-interaction --no-ansi" \\\n'
+    # Trigger autoloading as the runtime user without an IdP or a database.
+    # Reflection throws if either class is missing or cannot be loaded.
     '  && su librenms -s /bin/sh -c '
-    '"COMPOSER_CACHE_DIR=/tmp composer dump-autoload -o --no-interaction --no-ansi" \\\n'
+    '"php -r \'require \\"vendor/autoload.php\\"; '
+    'new ReflectionClass(SocialiteProviders\\Saml2\\Provider::class); '
+    'new ReflectionClass(LightSaml\\Binding\\BindingFactory::class);\'" \\\n'
     # Report all production advisories. Do not make Low/Medium findings abort
     # the build; the second audit below is the release gate.
     '  && su librenms -s /bin/sh -c '
