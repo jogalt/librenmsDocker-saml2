@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.merge.outputs.changed }}
+      sha: ${{ steps.merge.outputs.sha }}
 
     steps:
       - name: Checkout master with full history
@@ -34,23 +35,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Snapshot custom files
-        run: |
-          set -euo pipefail
-
-          sha256sum \
-            .saml2/prepare-dockerfile.py \
-            README-SAML2.md \
-            .github/workflows/build-saml2.yml \
-            .github/workflows/sync-upstream.yml \
-            | sort > /tmp/custom-files.before
-
-          rm -rf /tmp/fork-workflows
-          mkdir -p /tmp/fork-workflows
-          cp -a .github/workflows/. /tmp/fork-workflows/
-
       - name: Fetch and merge LibreNMS upstream
         id: merge
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -67,73 +54,46 @@ jobs:
             exit 0
           fi
 
-          # Always create a merge commit. This gives us a safe commit to amend
-          # after restoring the fork-owned workflow directory.
-          git merge --no-edit --no-ff upstream/master
-
-          # .github/workflows is owned by this fork. Remove anything imported
-          # from upstream and restore the exact pre-merge workflow directory.
-          rm -rf .github/workflows
-          mkdir -p .github/workflows
-          cp -a /tmp/fork-workflows/. .github/workflows/
-
-          git add -A .github/workflows
-
-          # Rewrite only the merge result. The upstream commit remains a parent,
-          # but its workflow tree is not imported into this fork.
-          git commit --amend --no-edit
-
-          after="$(git rev-parse HEAD)"
-
-          if [ "$before" = "$after" ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+          # Leave both clean and conflicted merges open until we restore workflows.
+          rc=0
+          git merge --no-ff --no-commit upstream/master || rc=$?
+          if (( rc != 0 )); then
+            # Only recover a real merge with conflicts confined to workflows.
+            git rev-parse --verify -q MERGE_HEAD >/dev/null || exit "$rc"
+            conflicts="$RUNNER_TEMP/sync-unmerged"
+            git diff --name-only --diff-filter=U -z > "$conflicts"
+            if [[ "$rc" != 1 || ! -s "$conflicts" ]]; then
+              exit "$rc"
+            fi
+            while IFS= read -r -d '' path; do
+              if [[ "$path" != .github/workflows/* ]]; then
+                echo "::error::Unresolved conflict outside .github/workflows/. Refusing to sync."
+                git diff --name-only --diff-filter=U
+                git merge --abort
+                exit 1
+              fi
+            done < "$conflicts"
+            echo "All conflicts are in .github/workflows/. Keeping the fork's workflows."
           fi
 
-      - name: Verify custom files were not changed
-        run: |
-          set -euo pipefail
+          # Clear even delete/modify conflicts, then restore the fork's exact tree.
+          # This also excludes upstream workflow changes that merged cleanly.
+          git rm -rfq --ignore-unmatch -- .github/workflows/
+          git restore --source="$before" --staged --worktree -- .github/workflows/
 
-          sha256sum \
-            .saml2/prepare-dockerfile.py \
-            README-SAML2.md \
-            .github/workflows/build-saml2.yml \
-            .github/workflows/sync-upstream.yml \
-            | sort > /tmp/custom-files.after
+          echo "Checking fork-owned files against the pre-merge commit"
+          git diff --cached --exit-code --name-status "$before" -- \
+            .github/workflows/ .saml2/prepare-dockerfile.py README-SAML2.md
 
-          diff -u /tmp/custom-files.before /tmp/custom-files.after
+          echo "Checking all other files against upstream/master"
+          git diff --cached --exit-code --name-status --no-renames upstream/master -- . \
+            ':(exclude,glob).github/workflows/**' \
+            ':(exclude,literal).saml2/prepare-dockerfile.py' \
+            ':(exclude,literal)README-SAML2.md'
 
-      - name: Verify fork delta is fork-owned-files-only
-        run: |
-          set -euo pipefail
-
-          git diff --name-only upstream/master...HEAD | sort > /tmp/fork-delta.txt
-
-          unexpected="$({
-            grep -vE \
-              '^\.saml2/prepare-dockerfile\.py$|^README-SAML2\.md$|^\.github/workflows/.*$' \
-              /tmp/fork-delta.txt
-          } || true)"
-
-          if [ -n "$unexpected" ]; then
-            echo "Unexpected fork-specific files detected:" >&2
-            printf '%s\n' "$unexpected" >&2
-            echo >&2
-            echo "Refusing to push. Reconcile these files before syncing upstream." >&2
-            exit 1
-          fi
-
-          echo "Fork delta is limited to approved fork-owned paths:"
-          cat /tmp/fork-delta.txt
-
-      - name: Verify no upstream workflows were imported
-        run: |
-          set -euo pipefail
-
-          diff -ruN \
-            /tmp/fork-workflows \
-            .github/workflows
+          git commit --no-edit
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Push synchronized master
         if: steps.merge.outputs.changed == 'true'
@@ -144,5 +104,5 @@ jobs:
     if: needs.sync.outputs.changed == 'true'
     uses: ./.github/workflows/build-saml2.yml
     with:
-      ref: master
+      ref: ${{ needs.sync.outputs.sha }}
     secrets: inherit
