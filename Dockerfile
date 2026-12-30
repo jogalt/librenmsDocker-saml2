@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 
-# renovate: datasource=github-releases packageName=librenms/librenms versioning=semver
-ARG LIBRENMS_VERSION="26.11.0"
+# renovate: datasource=github-releases depName=librenms/librenms
+ARG LIBRENMS_VERSION="26.12.2"
+# renovate: datasource=docker depName=alpine versioning=docker
 ARG ALPINE_VERSION="3.25"
 
 FROM tianon/gosu:latest AS gosu
@@ -28,6 +29,7 @@ RUN apk --update --no-cache add \
     mariadb-client \
     monitoring-plugins \
     mtr \
+    nagios-plugins-snmp \
     net-snmp \
     net-snmp-tools \
     nginx \
@@ -90,6 +92,7 @@ RUN apk --update --no-cache add \
   && apk del build-dependencies \
   && rm -rf /var/www/* /tmp/* \
   && echo "/usr/sbin/fping -6 \$@" > /usr/sbin/fping6 \
+  && ln -s /usr/lib/nagios/plugins/check_snmp /usr/lib/monitoring-plugins/check_snmp \
   && chmod +x /usr/sbin/fping6 \
   && chmod u+s,g+s \
     /bin/ping \
