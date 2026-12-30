@@ -123,11 +123,9 @@ composer_injected = composer_needle + (
 
 text = text.replace(composer_needle, composer_injected, 1)
 
-# 5. Upstream uses gosu in both CLI wrappers: /usr/local/bin/artisan and
-# /usr/bin/lnms. The same image already uses s6-setuidgid throughout its service
-# scripts. Replace both wrappers with the equivalent s6 helper before removing
-# the gosu stage/copy so no startup or operator CLI path still depends on gosu.
-wrapper_replacements = [
+# 5. The shell wrappers can use exec. The collectors need an executable path
+# and must pass their original input and arguments through to the PHP handlers.
+runtime_replacements = [
     (
         Path("rootfs/usr/local/bin/artisan"),
         'gosu librenms:librenms php artisan "$@"',
@@ -138,18 +136,25 @@ wrapper_replacements = [
         'gosu librenms:librenms php -f /opt/librenms/lnms "$@"',
         'exec s6-setuidgid librenms php -f /opt/librenms/lnms "$@"',
     ),
+    (
+        Path("rootfs/etc/snmp/snmptrapd.conf"),
+        "traphandle default /usr/local/bin/gosu librenms:librenms /opt/librenms/snmptrap.php",
+        "traphandle default /usr/bin/s6-setuidgid librenms /opt/librenms/snmptrap.php",
+    ),
+    (
+        Path("rootfs/etc/syslog-ng/syslog-ng.conf"),
+        'program("/usr/local/bin/gosu librenms:librenms /opt/librenms/syslog.php"',
+        'program("/usr/bin/s6-setuidgid librenms /opt/librenms/syslog.php"',
+    ),
 ]
 
-for wrapper_path, gosu_command, s6_command in wrapper_replacements:
-    wrapper_text = wrapper_path.read_text()
-    if s6_command not in wrapper_text:
-        if wrapper_text.count(gosu_command) != 1:
-            sys.exit(
-                f"Refusing to patch: expected exactly one gosu invocation in {wrapper_path}. "
-                "Upstream wrapper changed; review before removing gosu."
-            )
-        wrapper_text = wrapper_text.replace(gosu_command, s6_command, 1)
-        wrapper_path.write_text(wrapper_text)
+for runtime_path, gosu_command, s6_command in runtime_replacements:
+    contents = runtime_path.read_text()
+    if contents.count(s6_command) == 1 and gosu_command not in contents:
+        continue
+    if contents.count(gosu_command) != 1 or s6_command in contents:
+        sys.exit(f"Refusing to patch: expected one known invocation in {runtime_path}.")
+    runtime_path.write_text(contents.replace(gosu_command, s6_command, 1))
 
 # Refuse to remove gosu if upstream adds another runtime reference. This makes
 # an upstream change fail visibly instead of publishing an image that starts but
@@ -168,7 +173,7 @@ for candidate in Path("rootfs").rglob("*"):
 
 if remaining_gosu_refs:
     sys.exit(
-        "Refusing to remove gosu: runtime references remain after wrapper replacement:\n"
+        "Refusing to remove gosu: runtime references remain after CLI and collector updates:\n"
         + "\n".join(remaining_gosu_refs)
     )
 
@@ -184,5 +189,18 @@ if text.count(gosu_stage) != 1 or text.count(gosu_copy) != 1:
 text = text.replace(gosu_stage, "", 1)
 text = text.replace(gosu_copy, "", 1)
 
+# Check the Alpine helper path and handler permissions on every target platform
+# without starting the collectors or connecting to a database.
+rootfs_copy = "COPY rootfs /\n"
+if text.count(rootfs_copy) != 1:
+    sys.exit("Refusing to patch: expected exactly one rootfs COPY.")
+handler_check = r"""
+RUN /usr/bin/s6-setuidgid librenms sh -ec ' \
+    test "$(id -un)" = librenms && test "$(id -gn)" = librenms && \
+    test -x /opt/librenms/snmptrap.php && test -x /opt/librenms/syslog.php && \
+    php -l /opt/librenms/snmptrap.php && php -l /opt/librenms/syslog.php'
+"""
+text = text.replace(rootfs_copy, rootfs_copy + handler_check, 1)
+
 path.write_text(text)
-print("Injected SAML2/security hardening, replaced gosu CLI wrappers, and removed gosu.")
+print("Applied SAML2 and security updates. CLI, SNMP traps and syslog use s6-setuidgid.")
