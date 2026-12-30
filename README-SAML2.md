@@ -9,27 +9,33 @@ The repository keeps LibreNMS upstream-owned files unchanged in Git. In
 particular, `Dockerfile`, `docker-bake.hcl`, `rootfs/`, `examples/`, and `test/`
 are allowed to sync directly from `librenms/docker:master`.
 
-Fork-specific behavior is limited to:
+This fork owns the workflows, `.saml2/prepare-dockerfile.py` and this README.
+Each runner applies SAML2 and security changes to its own Dockerfile and
+rootfs checkout. Those generated changes stay in the build workspace.
 
-- `.saml2/prepare-dockerfile.py`
-- `.github/workflows/build-saml2.yml`
-- `.github/workflows/sync-upstream.yml`
-- `README-SAML2.md`
+## Parallel builds
 
-During a GitHub Actions build, `prepare-dockerfile.py` modifies the checked-out
-upstream `Dockerfile` **only in the runner workspace** by inserting the SAML2
-Composer dependency immediately after LibreNMS's normal Composer install.
-Nothing writes that modified Dockerfile back to the repository.
+Four independent jobs run the upstream `image-all` Bake target, each with a
+single platform and a separate cache. GitHub schedules up to four at once.
+A failed job leaves the others running so their logs remain available.
 
-The build then runs upstream's `image-all` Bake target. Therefore the SAML2
-image follows the platform list defined by the current upstream
-`docker-bake.hcl`; no architecture list is duplicated in this fork.
+| Platform | GitHub runner | Execution |
+| --- | --- | --- |
+| `linux/amd64` | `ubuntu-24.04` | Native |
+| `linux/arm64` | `ubuntu-24.04-arm` | Native |
+| `linux/arm/v7` | `ubuntu-24.04` | QEMU arm |
+| `linux/s390x` | `ubuntu-24.04` | QEMU s390x |
+
+Each job pushes its image by digest. The merge job checks that all four
+digests are distinct, come from the same commit and cover the platforms
+in upstream's `docker-bake.hcl`. A change to the upstream platform list
+blocks promotion until the runner matrix and checks match the new list.
 
 ## Update LibreNMS
 
 Run the `sync-upstream` workflow against `master`.
 
-It fetches and merges `librenms/docker:master`, verifies the four custom files
+It fetches and merges `librenms/docker:master`, checks that fork-owned files
 are unchanged, verifies there are no unexpected fork-only files, pushes the
 updated `master`, and invokes `build-saml2` if upstream changed.
 
@@ -46,36 +52,26 @@ of guessing or silently publishing an image without SAML support.
 
 ## Security hardening and promotion gate
 
-The runner-only Dockerfile injector also performs conservative remediation that
-can be applied without changing LibreNMS source files:
+The build updates Alpine packages within the selected release and checks
+Python dependencies with `pip check`. It uses `s6-setuidgid` for the CLI and
+collector scripts and checks both PHP handlers as the LibreNMS user.
 
-- upgrades packages available within the selected Alpine release (`apk upgrade`);
-- requires `urllib3>=2.8.0,<3`;
-- requires `setuptools>=78.1.1`;
-- requires `jaraco.context>=6.1.0,<7`;
-- runs `pip check` after the Python dependency update;
-- runs `composer audit --no-dev --abandoned=report` after installing SAML2.
+The merge job publishes the combined candidate as `sha-<12-character-commit>`
+and verifies its platform list. Scout scans each platform by the combined
+index digest. A fixable High or Critical finding in an Alpine or Python
+package blocks promotion. Go findings remain informational. Only after all
+four platforms pass does the promotion job tag the scanned digest as `latest`.
 
-The GitHub build no longer writes directly to `:latest`. It first publishes an
-immutable `sha-<commit>` candidate, scans every platform from upstream's
-`image-all` target, and promotes that exact manifest to `:latest` only when all
-platforms pass the blocking scan.
-
-Promotion is blocked for fixable Critical/High vulnerabilities in Alpine (`apk`)
-and Python (`pypi`) packages. Go findings are still reported, but are not used as
-a generic blocking gate because the upstream `gosu` project requires Go CVEs to
-be evaluated for reachable vulnerable code with `govulncheck` rather than by Go
-stdlib version alone.
-
-`sync-upstream` runs hourly at minute 17 and still supports manual dispatch. If
-upstream has not changed, it does not invoke a new image build.
+`sync-upstream` runs hourly at minute 17 and supports manual dispatch.
+If upstream has not changed, it skips the build.
 
 ## Composer security remediation
 
-The build starts with the Composer lock shipped by the selected LibreNMS release,
-then performs a targeted minimal-change update of `laravel/framework`,
-`league/commonmark`, `league/flysystem`, and `phpseclib/phpseclib`. This avoids a
-blanket dependency refresh while allowing published security fixes to move ahead
-of the release lock when needed. All production Composer advisories are reported;
-remaining High/Critical advisories block publication, while Low/Medium findings
+The build starts with LibreNMS's release lock. A single targeted update
+resolves SAML2, Socialite, phpseclib and the production packages listed in
+`.saml2/prepare-dockerfile.py`. Composer keeps the application's version
+constraints. PHP checks that the SAML provider and LightSAML load successfully.
+
+The complete production audit is logged. High, Critical or unscored
+advisories fail the build. Low and Medium findings and abandoned packages
 remain visible for review.

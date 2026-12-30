@@ -27,30 +27,53 @@ on:
         type: string
         default: master
 
+env:
+  IMAGE: jogaltanon/librenms-saml2
+
 jobs:
   build:
-    runs-on: ubuntu-latest
-    outputs:
-      candidate: ${{ steps.refs.outputs.candidate }}
-      platforms: ${{ steps.platforms.outputs.platforms }}
+    name: Build ${{ matrix.platform }} (${{ matrix.qemu && 'QEMU' || 'native' }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - platform: linux/amd64
+            key: amd64
+            runner: ubuntu-24.04
+            qemu: ''
+          - platform: linux/arm64
+            key: arm64
+            runner: ubuntu-24.04-arm
+            qemu: ''
+          - platform: linux/arm/v7
+            key: armv7
+            runner: ubuntu-24.04
+            qemu: arm
+          - platform: linux/s390x
+            key: s390x
+            runner: ubuntu-24.04
+            qemu: s390x
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
 
-      - name: Resolve immutable candidate tag
-        id: refs
-        shell: bash
+      - name: Check runner architecture
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          QEMU: ${{ matrix.qemu }}
         run: |
           set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          short_sha="$(git rev-parse --short=12 HEAD)"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "candidate=jogaltanon/librenms-saml2:sha-$short_sha" >> "$GITHUB_OUTPUT"
+          echo "Building $PLATFORM on $RUNNER_ARCH"
+          case "$PLATFORM:$RUNNER_ARCH:$QEMU" in
+            linux/amd64:X64:|linux/arm64:ARM64:|linux/arm/v7:X64:arm|linux/s390x:X64:s390x) ;;
+            *) echo "::error::Unexpected runner or emulation setting"; exit 1 ;;
+          esac
 
-      # Patch only the runner workspace. The tracked Dockerfile remains an exact
-      # upstream file so sync-upstream can merge it normally.
       - name: Inject SAML2 and security hardening
         run: |
           set -euo pipefail
@@ -58,24 +81,14 @@ jobs:
           grep -n -A8 -B2 'urllib3>=2.8.0' Dockerfile
           grep -n -A6 -B2 'socialiteproviders/saml2' Dockerfile
 
-      - name: Set up QEMU
+      - name: Register only the required QEMU emulator
+        if: matrix.qemu != ''
         uses: docker/setup-qemu-action@v4
+        with:
+          platforms: ${{ matrix.qemu }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-
-      - name: Resolve upstream image-all platforms
-        id: platforms
-        shell: bash
-        run: |
-          set -euo pipefail
-          platforms="$(docker buildx bake image-all --print | jq -c '.target["image-all"].platforms')"
-          if [ "$(jq 'length' <<<"$platforms")" -lt 1 ]; then
-            echo "No platforms found in upstream image-all target" >&2
-            exit 1
-          fi
-          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
-          echo "Building upstream platforms: $platforms"
 
       - name: Login to Docker Hub
         uses: docker/login-action@v4
@@ -83,29 +96,122 @@ jobs:
           username: ${{ vars.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      # Build an immutable candidate first. :latest is not touched until every
-      # platform passes the blocking security checks below.
-      - name: Build and push upstream multi-arch SAML2 candidate
+      # Build from the modified workspace. No matrix job publishes a shared tag.
+      - name: Bake one platform and push by digest
+        id: bake
         uses: docker/bake-action@v7
         with:
           source: .
           targets: image-all
           pull: true
-          push: true
           provenance: mode=max
           set: |
-            image-all.tags=${{ steps.refs.outputs.candidate }}
-            image-all.cache-from=type=gha,scope=librenms-saml2
-            image-all.cache-to=type=gha,mode=max,scope=librenms-saml2
+            image-all.platform=${{ matrix.platform }}
+            image-all.tags=
+            image-all.output=type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+            image-all.cache-from=type=gha,scope=librenms-saml2-${{ matrix.key }}
+            image-all.cache-to=type=gha,mode=max,scope=librenms-saml2-${{ matrix.key }}
+
+      - name: Record platform, commit and digest
+        env:
+          DIGEST: ${{ fromJSON(steps.bake.outputs.metadata)['image-all']['containerimage.digest'] }}
+          PLATFORM: ${{ matrix.platform }}
+          KEY: ${{ matrix.key }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Missing or invalid Bake digest"; exit 1; }
+          jq -n --arg platform "$PLATFORM" --arg sha "$(git rev-parse HEAD)" \
+            --arg digest "$DIGEST" '$ARGS.named' > "$RUNNER_TEMP/$KEY.json"
+
+      - name: Upload platform digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: saml2-digest-${{ matrix.key }}
+          path: ${{ runner.temp }}/${{ matrix.key }}.json
+          if-no-files-found: error
+          overwrite: true
+
+  merge:
+    name: Assemble and verify multi-arch candidate
+    needs: build
+    runs-on: ubuntu-24.04
+    outputs:
+      candidate: ${{ steps.merge.outputs.candidate }}
+      platforms: ${{ steps.merge.outputs.platforms }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Download only this run's platform digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: saml2-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Check all inputs and publish the SHA candidate
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          platforms="$(docker buildx bake image-all --print | jq -ce '.target["image-all"].platforms | sort')"
+          files=("$RUNNER_TEMP"/digests/*.json)
+          # A changed upstream platform list needs an explicit runner selection.
+          jq -se --arg sha "$sha" --argjson expected "$platforms" '
+            length == 4 and (map(.platform) | sort) == $expected and
+            (map(.platform) | unique | length) == 4 and
+            (map(.digest) | unique | length) == 4 and
+            all(.[]; .sha == $sha and (.digest | test("^sha256:[0-9a-f]{64}$")))
+          ' "${files[@]}" >/dev/null || {
+            echo "::error::Expected four unique builds of $sha matching upstream $platforms"
+            exit 1
+          }
+
+          refs=()
+          for file in "${files[@]}"; do
+            digest="$(jq -er '.digest' "$file")"
+            refs+=("$IMAGE@$digest")
+          done
+          docker buildx imagetools create --tag "$IMAGE:sha-${sha:0:12}" \
+            --metadata-file "$RUNNER_TEMP/index.json" "${refs[@]}"
+          digest="$(jq -er '.["containerimage.descriptor"].digest' "$RUNNER_TEMP/index.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          candidate="$IMAGE@$digest"
+
+          # Inspect the actual index. BuildKit provenance has its own descriptors.
+          docker buildx imagetools inspect --raw "$candidate" |
+            jq -e --argjson expected "$platforms" '
+              [.manifests[]
+                | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")
+                | .platform
+                | if .architecture == "arm64" and .variant == "v8" then del(.variant) else . end
+                | [.os, .architecture, .variant] | map(select(. != null and . != "")) | join("/")
+              ] | sort == $expected
+            ' || { echo "::error::Candidate index does not match $platforms"; exit 1; }
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
 
   scan:
     name: Security scan (${{ matrix.platform }})
-    needs: build
+    needs: merge
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.build.outputs.platforms) }}
+        platform: ${{ fromJSON(needs.merge.outputs.platforms) }}
     steps:
       - name: Login to Docker Hub
         uses: docker/login-action@v4
@@ -120,7 +226,7 @@ jobs:
         uses: docker/scout-action@v1
         with:
           command: cves
-          image: registry://${{ needs.build.outputs.candidate }}
+          image: registry://${{ needs.merge.outputs.candidate }}
           platform: ${{ matrix.platform }}
           only-severities: critical,high
           only-package-types: apk,pypi
@@ -128,15 +234,13 @@ jobs:
           exit-code: true
           summary: true
 
-      # Report Go findings but do not make generic stdlib matches a release
-      # blocker. LibreNMS currently imports gosu from tianon/gosu, whose security
-      # policy requires reachability analysis with govulncheck for Go CVEs.
+      # Keep the informational Go report separate from the blocking checks.
       - name: Report fixable Critical/High Go CVEs
         uses: docker/scout-action@v1
         continue-on-error: true
         with:
           command: cves
-          image: registry://${{ needs.build.outputs.candidate }}
+          image: registry://${{ needs.merge.outputs.candidate }}
           platform: ${{ matrix.platform }}
           only-severities: critical,high
           only-package-types: golang
@@ -147,7 +251,7 @@ jobs:
   promote:
     name: Promote candidate to latest
     needs:
-      - build
+      - merge
       - scan
     runs-on: ubuntu-latest
     steps:
@@ -163,8 +267,8 @@ jobs:
       - name: Promote tested manifest to latest
         shell: bash
         env:
-          CANDIDATE: ${{ needs.build.outputs.candidate }}
-          FINAL: jogaltanon/librenms-saml2:latest
+          CANDIDATE: ${{ needs.merge.outputs.candidate }}
+          FINAL: ${{ env.IMAGE }}:latest
         run: |
           set -euo pipefail
           docker buildx imagetools create --tag "$FINAL" "$CANDIDATE"

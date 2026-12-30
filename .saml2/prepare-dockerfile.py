@@ -87,6 +87,10 @@ composer_injected = composer_needle + (
     '"FORCE=1 COMPOSER_CACHE_DIR=/tmp composer update '
     'socialiteproviders/saml2 laravel/socialite phpseclib/phpseclib '
     'laravel/framework league/commonmark league/flysystem '
+    # Unlock the six production packages flagged against LibreNMS 26.12.2.
+    # Keep the release's compatibility constraints and Composer advisory policy.
+    'phpmailer/phpmailer spomky-labs/pki-framework web-token/jwt-library '
+    'php-http/client-common php-http/message predis/predis '
     '--with-all-dependencies --minimal-changes --no-dev '
     '--no-interaction --no-ansi --no-progress" \\\n'
     '  && su librenms -s /bin/sh -c '
@@ -102,7 +106,7 @@ composer_injected = composer_needle + (
     '  && su librenms -s /bin/sh -c '
     '"COMPOSER_CACHE_DIR=/tmp composer audit --no-dev --abandoned=report '
     '--no-interaction --no-ansi || true" \\\n'
-    # Fail if any High/Critical production Composer advisory remains.
+    # Fail on High, Critical and unscored production advisories.
     '  && su librenms -s /bin/sh -c '
     '"COMPOSER_CACHE_DIR=/tmp composer audit --no-dev --abandoned=report '
     '--ignore-severity=low --ignore-severity=medium --no-interaction --no-ansi" \\\n'
